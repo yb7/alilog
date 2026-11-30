@@ -5,11 +5,13 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 
 	"github.com/pelletier/go-toml/v2"
 )
 
 var slsConfig *SlsConfig = nil
+var configMu sync.RWMutex
 
 type SlsConfig struct {
 	AccessKeyID     string
@@ -19,30 +21,52 @@ type SlsConfig struct {
 	LogStore        string
 	Topic           string
 	Tags            map[string]string
+	// MaxBlockSec controls how long enqueueing waits when the SLS buffer is full.
+	// Zero (the default) drops the SLS copy immediately; a negative value waits indefinitely.
+	MaxBlockSec int
 }
 
 func (s *SlsConfig) IsValid() bool {
-	notValid := slsConfig == nil || len(slsConfig.AccessKeyID) == 0 || len(slsConfig.AccessKeySecret) == 0 || len(slsConfig.EndPoint) == 0
+	notValid := s == nil || len(s.AccessKeyID) == 0 || len(s.AccessKeySecret) == 0 || len(s.EndPoint) == 0
 	return !notValid
+}
+
+// currentSlsConfig returns an immutable configuration snapshot.
+func currentSlsConfig() *SlsConfig {
+	configMu.RLock()
+	defer configMu.RUnlock()
+	return slsConfig
 }
 
 func SetConfig(config *SlsConfig) {
 	if config == nil {
 		return
 	}
-	slsConfig = config
+	next := *config
+	if config.Tags != nil {
+		next.Tags = make(map[string]string, len(config.Tags))
+		for k, v := range config.Tags {
+			next.Tags[k] = v
+		}
+	}
 
-	if len(slsConfig.ProjectName) == 0 && len(os.Getenv("ALILOG_PROJECT_NAME")) > 0 {
-		slsConfig.ProjectName = os.Getenv("ALILOG_PROJECT_NAME")
+	if len(next.ProjectName) == 0 && len(os.Getenv("ALILOG_PROJECT_NAME")) > 0 {
+		next.ProjectName = os.Getenv("ALILOG_PROJECT_NAME")
 	}
-	if len(slsConfig.LogStore) == 0 && len(os.Getenv("ALILOG_LOG_STORE")) > 0 {
-		slsConfig.LogStore = os.Getenv("ALILOG_LOG_STORE")
+	if len(next.LogStore) == 0 && len(os.Getenv("ALILOG_LOG_STORE")) > 0 {
+		next.LogStore = os.Getenv("ALILOG_LOG_STORE")
 	}
-	if len(slsConfig.Tags) == 0 && len(os.Getenv("ALILOG_TAGS")) > 0 {
+	if len(next.Tags) == 0 && len(os.Getenv("ALILOG_TAGS")) > 0 {
 		tags := make(map[string]string)
-		toml.Unmarshal([]byte(os.Getenv("ALILOG_TAGS")), tags)
-		slsConfig.Tags = tags
+		if err := toml.Unmarshal([]byte(os.Getenv("ALILOG_TAGS")), &tags); err != nil {
+			stdError.Println("invalid ALILOG_TAGS: expected TOML key/value pairs")
+		} else {
+			next.Tags = tags
+		}
 	}
+	configMu.Lock()
+	slsConfig = &next
+	configMu.Unlock()
 }
 
 func InitFromConfigFile(cfgFile string) {

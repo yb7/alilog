@@ -15,10 +15,11 @@ import (
 )
 
 type SLog struct {
-	projectName  string
-	logStoreName string
-	ip           string
-	params       *LogParams
+	projectName      string
+	logStoreName     string
+	ip               string
+	params           *LogParams
+	useDefaultConfig bool
 }
 
 func New(projectName, logStoreName string) *SLog {
@@ -41,10 +42,24 @@ type LogParams struct {
 }
 
 func (p *LogParams) getParams() map[string]any {
-	if p.Params == nil {
-		p.Params = make(map[string]any)
+	if p == nil {
+		return nil
 	}
 	return p.Params
+}
+
+// clone copies the logging fields and trace IDs. Values stored inside Params
+// retain their original types and should not be mutated while logging.
+func (p *LogParams) clone() *LogParams {
+	copy := &LogParams{Params: make(map[string]any)}
+	if p == nil {
+		return copy
+	}
+	copy.TraceId = slices.Clone(p.TraceId)
+	for k, v := range p.Params {
+		copy.Params[k] = v
+	}
+	return copy
 }
 
 func (p *LogParams) getStrValue(k string) (string, bool) {
@@ -66,7 +81,7 @@ func WithContext(ctx context.Context) *SLog {
 	if !ok {
 		return log
 	}
-	log.params = logParams
+	log.params = logParams.clone()
 	return log
 }
 func getLogParamsFromContext(ctx context.Context) (*LogParams, bool) {
@@ -77,25 +92,27 @@ func writeToContext(ctx context.Context, p *LogParams) context.Context {
 	return context.WithValue(ctx, "LOG_PARAMS", p)
 }
 func (l *SLog) CreateLogContext(ctx context.Context) context.Context {
-	return writeToContext(ctx, l.params)
+	return writeToContext(ctx, l.params.clone())
 }
+
+// WithTraceId appends IDs to this logger. Loggers obtained with WithContext
+// have their own copy, so appending does not mutate the source context.
 func (l *SLog) WithTraceId(traceId ...string) *SLog {
+	if l.params == nil {
+		l.params = (&LogParams{}).clone()
+	}
 	l.params.appendTraceId(traceId...)
 	return l
 }
 func (l *SLog) With(k string, v any) *SLog {
-	params := make(map[string]any)
-	for k, v := range l.params.getParams() {
-		params[k] = v
-	}
-	params[k] = v
+	params := l.params.clone()
+	params.Params[k] = v
 	return &SLog{
-		projectName:  l.projectName,
-		logStoreName: l.logStoreName,
-		ip:           l.ip,
-		//project:      l.project,
-		//logStore:     l.logStore,
-		params: &LogParams{Params: params},
+		projectName:      l.projectName,
+		logStoreName:     l.logStoreName,
+		ip:               l.ip,
+		params:           params,
+		useDefaultConfig: l.useDefaultConfig,
 	}
 }
 func (l *SLog) Tracef(format string, v ...interface{}) {
@@ -134,16 +151,18 @@ func (l *SLog) ToTestifyTestingT() TestingT {
 }
 func (l *SLog) Error(err error) error {
 	if err != nil {
-		l.doLog("error", err.Error())
+		l.doLog("error", "%s", err.Error())
 	}
 	return err
 }
 func (l *SLog) Fatal(err error) {
 	l.Error(err)
+	flushSlsBeforeExit()
 	os.Exit(1)
 }
 func (l *SLog) Fatalf(format string, v ...interface{}) {
 	l.doLog("error", format, v...)
+	flushSlsBeforeExit()
 	os.Exit(1)
 }
 
@@ -212,7 +231,12 @@ func (l *SLog) doLog(level string, format string, v ...interface{}) {
 	}
 	msgArr = append(msgArr, msg)
 	stdLog.Println(strings.Join(msgArr, " - "))
-	if producerInstance != nil && len(l.projectName) > 0 && len(l.logStoreName) > 0 {
+	cfg := currentSlsConfig()
+	projectName, logStoreName := l.projectName, l.logStoreName
+	if l.useDefaultConfig && cfg != nil && cfg.IsValid() {
+		projectName, logStoreName = cfg.ProjectName, cfg.LogStore
+	}
+	if currentProducer() != nil && len(projectName) > 0 && len(logStoreName) > 0 {
 
 		contents := map[string]string{
 			"level":       level,
@@ -221,8 +245,8 @@ func (l *SLog) doLog(level string, format string, v ...interface{}) {
 		}
 
 		topic := ""
-		if slsConfig.Tags != nil {
-			for k, v := range slsConfig.Tags {
+		if cfg != nil {
+			for k, v := range cfg.Tags {
 				if k == "topic" {
 					topic = v
 				} else {
@@ -248,7 +272,7 @@ func (l *SLog) doLog(level string, format string, v ...interface{}) {
 
 			for k, v := range l.params.getParams() {
 				strValue, err := ToStringE(v)
-				if err != nil {
+				if err == nil {
 					contents[k] = strValue
 				}
 			}
@@ -257,8 +281,8 @@ func (l *SLog) doLog(level string, format string, v ...interface{}) {
 		ip := ipAddr()
 
 		writeLogToSls(ip, topic, &logDto{
-			ProjectName:  l.projectName,
-			LogStoreName: l.logStoreName,
+			ProjectName:  projectName,
+			LogStoreName: logStoreName,
 			Time:         time.Now(),
 			Contents:     contents,
 		})

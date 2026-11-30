@@ -31,11 +31,12 @@ func (l *logDto) SlsLogContents() []*sls.LogContent {
 }
 
 func writeLogToSls(ip, topic string, dto *logDto) {
-	if producerInstance == nil {
+	p := currentProducer()
+	if p == nil {
 		return
 	}
 	//dividedByLogStore := make(map[*sls.LogStore][]*sls.Log)
-	err := producerInstance.SendLog(dto.ProjectName, dto.LogStoreName, topic, ip, &sls.Log{
+	err := p.SendLog(dto.ProjectName, dto.LogStoreName, topic, ip, &sls.Log{
 		Time:     proto.Uint32(uint32(dto.Time.Unix())),
 		Contents: dto.SlsLogContents(),
 	})

@@ -18,23 +18,14 @@ import (
 // }
 
 func defaultLogger() *SLog {
-	var defaultProjectName string
-	var defaultLogStore string
-	if slsConfig.IsValid() {
-		defaultLogStore = slsConfig.LogStore
-		defaultProjectName = slsConfig.ProjectName
-	}
-	return New(defaultProjectName, defaultLogStore)
+	log := New("", "")
+	log.useDefaultConfig = true
+	return log
 }
 
 func AppendTraceIdToContext(ctx context.Context, traceIds ...string) context.Context {
 	logParams, _ := getLogParamsFromContext(ctx)
-	if logParams == nil {
-		logParams = &LogParams{
-			TraceId: make([]string, 0),
-			Params:  make(map[string]any),
-		}
-	}
+	logParams = logParams.clone()
 	logParams.appendTraceId(traceIds...)
 	return writeToContext(ctx, logParams)
 }
@@ -68,15 +59,17 @@ func ToTestifyTestingT() TestingT {
 }
 func Error(err error) error {
 	if err != nil {
-		defaultLogger().doLog("error", err.Error())
+		defaultLogger().doLog("error", "%s", err.Error())
 	}
 	return err
 }
 func Fatal(err error) {
 	defaultLogger().Error(err)
+	flushSlsBeforeExit()
 	os.Exit(1)
 }
 func Fatalf(format string, v ...interface{}) {
 	defaultLogger().doLog("error", format, v...)
+	flushSlsBeforeExit()
 	os.Exit(1)
 }

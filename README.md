@@ -1,11 +1,69 @@
+## 初始化
+
 ```go
 alilog.InitFromConfigFile(os.Getenv("ALILOG_CONFIG"))
 alilog.StartSlsLog()
 defer alilog.CloseSlsLog(3000)
 ```
 
+也可以先调用 `alilog.SetConfig(config)`，再调用 `StartSlsLog()`。`SetConfig` 保存配置及 `Tags` map 的副本；修改传入的对象不会自动更新日志配置，需要再次调用 `SetConfig`。producer 的连接和缓冲参数在 `StartSlsLog` 时读取。
 
-## **producer配置详解**
+## 缓冲区满时的行为
+
+`SlsConfig.MaxBlockSec` 控制 SLS 缓冲区满时，业务 goroutine 等待可用空间的时间，单位为秒：
+
+- `0`（默认）：立即放弃该条日志的 SLS 上传，并输出发送错误；该条日志的本地输出仍然保留。
+- 正数：最多等待指定秒数，超时后放弃该条日志的 SLS 上传。
+- 负数：沿用 SDK 的无限等待行为。只有显式设置才会启用；SLS 持续不可用时，记录日志的业务 goroutine 可能一直阻塞。
+
+例如，在通过 JSON 文件初始化时，设置 `"MaxBlockSec": 2` 可允许最多等待 2 秒。未配置该字段时，不会因等待 SLS 缓冲空间而阻塞业务请求。
+
+本库将 producer 缓冲上限设置为 5 MiB，单批大小为 50 KiB，单批条数为 20；下方 SDK 参数表中的默认值不代表本库实际采用的所有值。
+
+## 默认 logger 与固定路由
+
+`LogWith`、包级 `WithTraceId`、`WithContext` 等创建的默认 logger，在输出日志时读取当前配置中的 `ProjectName` 和 `LogStore`。可以在包级变量中创建 logger，随后在 `main` 中完成配置和启动：
+
+```go
+var serviceLog = alilog.LogWith("service", "sms")
+
+func main() {
+    alilog.InitFromConfigFile(os.Getenv("ALILOG_CONFIG"))
+    alilog.StartSlsLog()
+    defer alilog.CloseSlsLog(3000)
+
+    serviceLog.Infof("服务已启动")
+}
+```
+
+配置并启动之前的日志只输出到本地，不会补传。显式调用 `alilog.New(projectName, logStoreName)` 创建的 logger 使用指定的固定路由，不随默认配置中的 project/logstore 改变。
+
+## Trace 与 context
+
+`WithTraceId` 仍然修改当前 logger，并返回自身，因此原有的 `log.WithTraceId("jobId=123")` 写法继续有效。`With` 保留已有 trace，并创建独立的字段 map 和 trace 切片。`WithContext`、`CreateLogContext` 和 `AppendTraceIdToContext` 同样复制日志参数，子 logger 或子 context 追加 trace 不会影响父级或兄弟分支。
+
+需要把新增 trace 传给后续调用时，应显式传递派生的 context：
+
+```go
+log := alilog.WithContext(ctx).WithTraceId("jobId=123")
+childCtx := log.CreateLogContext(ctx)
+childCtx = alilog.AppendTraceIdToContext(childCtx, "sourceId=456")
+alilog.WithContext(childCtx).With("status", "done").Infof("处理完成")
+```
+
+并发任务应各自从 context 派生 logger，避免同时对同一个 logger 调用 `WithTraceId`。字段 map 的复制不会深拷贝字段值中保存的指针、map 或 slice。
+
+## 退出前刷新
+
+包级和 `SLog` 上的 `Fatal` / `Fatalf` 在记录错误后，会在退出前尝试刷新 SLS 缓冲区，最多等待 3000 毫秒，然后以状态码 1 退出。刷新超时不会继续等待，也不保证尚未发送的日志已经被 SLS 接收。若显式配置了 `MaxBlockSec`，记录错误时的入队等待发生在这段刷新时间之前。
+
+正常退出时仍应调用 `CloseSlsLog(timeoutMs)`，超时限制覆盖整个刷新等待过程；超时返回后，底层 SDK 可能继续在后台排空缓冲区。重复调用 `CloseSlsLog` 或 `Fatal` 会等待同一次刷新。`SafeCloseSlsLog()` 则等待刷新完成，不设置超时。
+
+已启动或正在关闭时，重复调用 `StartSlsLog()` 会被忽略。若要重新应用 producer 的连接或缓冲配置，需要更新配置，等待关闭完成后再调用 `StartSlsLog()`。
+
+`os.Exit` 不会执行 defer；`Fatal` 的刷新只覆盖它自身的退出路径，不会替应用注册信号处理或刷新其他资源。
+
+## producer SDK 参数参考
 
 [参考链接](https://github.com/aliyun/aliyun-log-go-sdk/blob/7cb5da33b5282aa0ea14bf56697ded4ce5818d37/producer/README.md?plain=1)
 
@@ -13,7 +71,7 @@ defer alilog.CloseSlsLog(3000)
 | ------------------- | ------ | ------------------------------------------------------------ |
 | TotalSizeLnBytes    | Int64  | 单个 producer 实例能缓存的日志大小上限，默认为 100MB。       |
 | MaxIoWorkerCount    | Int64  | 单个producer能并发的最多groutine的数量，默认为50，该参数用户可以根据自己实际服务器的性能去配置。 |
-| MaxBlockSec         | Int    | 如果 producer 可用空间不足，调用者在 send 方法上的最大阻塞时间，默认为 60 秒。<br/>如果超过这个时间后所需空间仍无法得到满足，send 方法会抛出TimeoutException。如果将该值设为0，当所需空间无法得到满足时，send 方法会立即抛出 TimeoutException。如果您希望 send 方法一直阻塞直到所需空间得到满足，可将该值设为负数。 |
+| MaxBlockSec         | Int    | producer 可用空间不足时，send 方法等待可用空间的最大秒数。SDK 默认 60 秒，本库通过 `SlsConfig.MaxBlockSec` 设置，默认 0，空间不足时立即返回错误；正数为最多等待秒数，负数为无限等待。 |
 | MaxBatchSize        | Int64  | 当一个 ProducerBatch 中缓存的日志大小大于等于 batchSizeThresholdInBytes 时，该 batch 将被发送，默认为 512 KB，最大可设置成 5MB。 |
 | MaxBatchCount       | Int    | 当一个 ProducerBatch 中缓存的日志条数大于等于 batchCountThreshold 时，该 batch 将被发送，默认为 4096，最大可设置成 40960。 |
 | LingerMs            | Int64  | 一个 ProducerBatch 从创建到可发送的逗留时间，默认为 2 秒，最小可设置成 100 毫秒。 |
